@@ -53,29 +53,52 @@ function getCourtInfo(token) {
 // ── Event parsing ─────────────────────────────────────────────────────────
 // Handles: "🎾 Guillaume · Campo 1"
 //          "🎾 Jesse & Mai & (maybe) Maria · Campo 6"
+//          "🎾 Filip campo 7"  (no · separator)
 function parseCalendarEvent(event) {
   const title = event.getTitle().trim()
   if (!title.startsWith('🎾')) return null
 
   const inner = title.replace(/^🎾\s*/, '')
-  const segments = inner.split(/\s*·\s*/)
-  if (segments.length < 2) return null
 
-  const courtSegment = segments[segments.length - 1]
-  const namesSegment = segments.slice(0, -1).join(' · ')
+  let namesSegment, courtSegment
+  if (inner.includes('·')) {
+    // Standard format: "Name(s) · Campo N"
+    const segments = inner.split(/\s*·\s*/)
+    courtSegment = segments[segments.length - 1]
+    namesSegment = segments.slice(0, -1).join(' · ')
+  } else {
+    // Compact format: "Name campo N" or "Name Campo N"
+    const compactMatch = inner.match(/^(.+?)\s+[Cc]ampo\s+(\w+)$/)
+    if (!compactMatch) return null
+    namesSegment = compactMatch[1].trim()
+    courtSegment = 'Campo ' + compactMatch[2]
+  }
 
-  // Parse court
-  const courtMatch = courtSegment.match(/Campo\s+(\w+)/i)
-  const courtInfo = courtMatch
-    ? getCourtInfo(courtMatch[1])
-    : { type: 'unknown', label: courtSegment, price: 0, courtNum: null }
-
-  // Parse names separated by " & ", flag "(maybe)" prefix
+  // Parse names first so we can apply per-student court pricing
   const people = namesSegment.split(/\s*&\s*/).map(n => {
     const isMaybe = /^\(maybe\)/i.test(n.trim())
     const name = n.trim().replace(/^\(maybe\)\s*/i, '').trim()
     return { name, isMaybe }
   }).filter(p => p.name.length > 0)
+
+  // Parse court — after names so we can apply per-student overrides
+  const courtMatch = courtSegment.match(/Campo\s+(\w+)/i)
+  let courtInfo
+  const isFilip = people.some(p => /^filip$/i.test(p.name.trim()))
+  if (isFilip) {
+    // Filip plays at a different club: €5/hr regular, €8/hr covered
+    const isCovered = /covered|coberto/i.test(courtSegment)
+    courtInfo = {
+      type:     isCovered ? 'covered' : 'hard',
+      label:    isCovered ? 'Covered court' : 'Hard court',
+      price:    isCovered ? 8 : 5,
+      courtNum: courtMatch ? courtMatch[1] : courtSegment,
+    }
+  } else {
+    courtInfo = courtMatch
+      ? getCourtInfo(courtMatch[1])
+      : { type: 'unknown', label: courtSegment, price: 0, courtNum: null }
+  }
 
   const start = event.getStartTime()
   const end   = event.getEndTime()
@@ -266,13 +289,17 @@ function eventKey(eventId) {
 
 // ── Core: fire for a single calendar event ────────────────────────────────
 function processEvent(eventId) {
-  const props   = PropertiesService.getScriptProperties()
-  const calId   = props.getProperty('CALENDAR_ID')
-  const sheetId = props.getProperty('SHEET_ID')
-  const baseUrl = props.getProperty('CONFIRM_BASE_URL') || 'https://tennis-lessons.vercel.app'
-
+  const props = PropertiesService.getScriptProperties()
+  const calId = props.getProperty('CALENDAR_ID')
   const event = CalendarApp.getCalendarById(calId).getEventById(eventId)
   if (!event) { console.log('Event not found: ' + eventId); return }
+  processEventObject(event)
+}
+
+function processEventObject(event) {
+  const props   = PropertiesService.getScriptProperties()
+  const sheetId = props.getProperty('SHEET_ID')
+  const baseUrl = props.getProperty('CONFIRM_BASE_URL') || 'https://tennis-lessons.vercel.app'
 
   const parsed = parseCalendarEvent(event)
   if (!parsed) { console.log('Not a tennis event: ' + event.getTitle()); return }
@@ -350,7 +377,10 @@ function schedulePostLessonTrigger(event) {
   const props   = PropertiesService.getScriptProperties()
   const eventId = event.getId()
 
-  // Mark this event as scheduled so the evening check skips it
+  // Skip if already scheduled (prevents duplicate triggers)
+  if (props.getProperty(eventKey(eventId))) return
+
+  // Mark as scheduled so the evening check skips it
   props.setProperty(eventKey(eventId), '1')
 
   const fireAt = new Date(event.getEndTime().getTime() + 5 * 60 * 1000)
@@ -371,25 +401,36 @@ function schedulePostLessonTrigger(event) {
 function dailyMorningSetup() {
   const props = PropertiesService.getScriptProperties()
   const calId = props.getProperty('CALENDAR_ID')
-  const tz    = Session.getScriptTimeZone()
 
-  const tomorrow    = new Date()
+  const now         = new Date()
+  const todayEnd    = new Date(now); todayEnd.setHours(23, 59, 59, 999)
+  const tomorrow    = new Date(now)
   tomorrow.setDate(tomorrow.getDate() + 1)
   tomorrow.setHours(0, 0, 0, 0)
   const tomorrowEnd = new Date(tomorrow)
   tomorrowEnd.setHours(23, 59, 59, 999)
 
-  const events = CalendarApp.getCalendarById(calId).getEvents(tomorrow, tomorrowEnd)
+  const cal = CalendarApp.getCalendarById(calId)
   let count = 0
-  events.forEach(e => {
+
+  // Schedule today's remaining lessons
+  cal.getEvents(now, todayEnd).forEach(e => {
     if (!e.getTitle().startsWith('🎾')) return
     schedulePostLessonTrigger(e)
     count++
   })
-  console.log('Morning setup: scheduled', count, 'lessons for tomorrow')
+
+  // Schedule tomorrow's lessons
+  cal.getEvents(tomorrow, tomorrowEnd).forEach(e => {
+    if (!e.getTitle().startsWith('🎾')) return
+    schedulePostLessonTrigger(e)
+    count++
+  })
+
+  console.log('Morning setup: scheduled', count, 'lessons for today and tomorrow')
 }
 
-// ── Daily 7pm: catch same-day last-minute additions ───────────────────────
+// ── Daily 10pm: catch same-day last-minute additions ─────────────────────
 function dailyEveningCheck() {
   const props = PropertiesService.getScriptProperties()
   const calId = props.getProperty('CALENDAR_ID')
@@ -582,8 +623,8 @@ function installTriggers() {
     .forEach(t => ScriptApp.deleteTrigger(t))
 
   ScriptApp.newTrigger('dailyMorningSetup').timeBased().everyDays(1).atHour(2).create()
-  ScriptApp.newTrigger('dailyEveningCheck').timeBased().everyDays(1).atHour(19).create()
-  console.log('✅ Triggers installed: dailyMorningSetup (2am), dailyEveningCheck (7pm)')
+  ScriptApp.newTrigger('dailyEveningCheck').timeBased().everyDays(1).atHour(22).create()
+  console.log('✅ Triggers installed: dailyMorningSetup (2am), dailyEveningCheck (10pm)')
 }
 
 // ── Testing helpers ───────────────────────────────────────────────────────
@@ -614,7 +655,7 @@ function testProcessTodaysLessons() {
   console.log('Processing', events.length, 'lesson(s) from today')
   events.forEach(e => {
     console.log('→', e.getTitle())
-    processEvent(e.getId())
+    processEventObject(e)
   })
 }
 
@@ -630,7 +671,7 @@ function testProcessMostRecentLesson() {
 
   if (!events.length) { console.log('No tennis events in last 7 days'); return }
   console.log('Processing:', events[0].getTitle())
-  processEvent(events[0].getId())
+  processEventObject(events[0])
 }
 
 // ── Debug: verify storage works ───────────────────────────────────────────

@@ -202,7 +202,11 @@ export default function ConfirmLesson() {
           <div className={styles.summaryRow}><span>Duration</span><strong>{formatDuration(durationMin)}</strong></div>
           <div className={styles.summaryRow}><span>Court</span><strong>{courtInfo ? `${courtInfo.label}${courtInfo.courtNum ? ` · Campo ${courtInfo.courtNum}` : ''}${courtInfo.type === 'covered' && lightsOn ? ' + lights' : ''}` : '—'}</strong></div>
           <div className={styles.summaryRow}><span>Total</span><strong>€{totalDue}</strong></div>
-          <div className={styles.summaryRow}><span>Payment</span><strong>{payment === 'pack' ? '📦 Package' : payment === 'paid' ? '✓ Paid' : 'Owes'}</strong></div>
+          <div className={styles.summaryRow}><span>Payment</span><strong>
+            {isPackage
+              ? (payment === 'pack' ? '📦 Package' : '📦 Owes')
+              : allPaid ? '✓ Paid' : anyPaid ? 'Partial' : 'Owes'}
+          </strong></div>
         </div>
       </div>
     </div>
