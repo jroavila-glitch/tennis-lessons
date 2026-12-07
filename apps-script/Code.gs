@@ -67,11 +67,11 @@ function parseCalendarEvent(event) {
     courtSegment = segments[segments.length - 1]
     namesSegment = segments.slice(0, -1).join(' · ')
   } else {
-    // Compact format: "Name campo N" or "Name Campo N"
-    const compactMatch = inner.match(/^(.+?)\s+[Cc]ampo\s+(\w+)$/)
+    // Compact format: "Name campo N" or "Name Campo N [coberto/covered]"
+    const compactMatch = inner.match(/^(.+?)\s+[Cc]ampo\s+(\w+)(.*)?$/)
     if (!compactMatch) return null
     namesSegment = compactMatch[1].trim()
-    courtSegment = 'Campo ' + compactMatch[2]
+    courtSegment = ('Campo ' + compactMatch[2] + (compactMatch[3] || '')).trim()
   }
 
   // Parse names first so we can apply per-student court pricing
@@ -287,22 +287,11 @@ function eventKey(eventId) {
   return 'sched_' + bytes.map(b => (b < 0 ? b + 256 : b).toString(16).padStart(2, '0')).join('').substring(0, 20)
 }
 
-// ── Core: fire for a single calendar event ────────────────────────────────
-function processEvent(eventId) {
-  const props = PropertiesService.getScriptProperties()
-  const calId = props.getProperty('CALENDAR_ID')
-  const event = CalendarApp.getCalendarById(calId).getEventById(eventId)
-  if (!event) { console.log('Event not found: ' + eventId); return }
-  processEventObject(event)
-}
-
-function processEventObject(event) {
+// ── Core processing — takes already-parsed event data ────────────────────
+function _doProcess(parsed) {
   const props   = PropertiesService.getScriptProperties()
   const sheetId = props.getProperty('SHEET_ID')
   const baseUrl = props.getProperty('CONFIRM_BASE_URL') || 'https://tennis-lessons.vercel.app'
-
-  const parsed = parseCalendarEvent(event)
-  if (!parsed) { console.log('Not a tennis event: ' + event.getTitle()); return }
 
   const sheet         = SpreadsheetApp.openById(sheetId).getSheetByName(SHEET_NAME)
   const knownStudents = getKnownStudents(sheet)
@@ -311,7 +300,6 @@ function processEventObject(event) {
   const peopleInfo = parsed.people.map(p => {
     const matchedName  = matchStudent(p.name, knownStudents)
     const pkgInfo      = getPackageInfo(sheet, matchedName)
-    // If the pack is already complete, reset so form treats next session as pack session 1
     const packComplete = pkgInfo.lastSession >= pkgInfo.packageSize && pkgInfo.lastSession > 0
     return {
       ...p,
@@ -319,7 +307,6 @@ function processEventObject(event) {
       ...pkgInfo,
       hasActivePackage: packComplete ? false : pkgInfo.hasActivePackage,
       lastSession:      packComplete ? 0     : pkgInfo.lastSession,
-      // F column is cumulative lesson hours; reset to this lesson's hours when pack just completed
       nextSession: packComplete
         ? Math.round(lessonHours * 100) / 100
         : Math.round((pkgInfo.lastSession + lessonHours) * 100) / 100,
@@ -327,13 +314,11 @@ function processEventObject(event) {
     }
   })
 
-  // Store lesson data server-side; put only a short ID in the WhatsApp URL
   const urlData  = { ...parsed, people: peopleInfo }
   const lessonId = Utilities.getUuid().replace(/-/g, '').substring(0, 10)
   storePendingLesson(lessonId, urlData)
   const confirmUrl = `${baseUrl}/confirm?id=${lessonId}`
 
-  // Build a readable WhatsApp message
   const confirmedPeople = peopleInfo.filter(p => !p.isMaybe)
   const maybes    = peopleInfo.filter(p => p.isMaybe)
   const nameStr   = confirmedPeople.map(p => p.name).join(', ')
@@ -355,16 +340,39 @@ function processEventObject(event) {
   console.log('Confirm URL length:', confirmUrl.length)
 }
 
+// processEventObject parses then delegates to _doProcess
+function processEventObject(event) {
+  const parsed = parseCalendarEvent(event)
+  if (!parsed) { console.log('Not a tennis event: ' + event.getTitle()); return }
+  _doProcess(parsed)
+}
+
+// processEvent is a fallback that re-fetches by ID — use only when no event object is available
+function processEvent(eventId) {
+  const props = PropertiesService.getScriptProperties()
+  const calId = props.getProperty('CALENDAR_ID')
+  const event = CalendarApp.getCalendarById(calId).getEventById(eventId)
+  if (!event) { console.log('Event not found: ' + eventId); return }
+  processEventObject(event)
+}
+
 // ── Trigger handler (called 5 min after lesson ends) ──────────────────────
 function runScheduledLesson(e) {
   const triggerId = e && e.triggerUid
   if (!triggerId) return
-  const props   = PropertiesService.getScriptProperties()
-  const eventId = props.getProperty('trigger_' + triggerId)
-  if (!eventId) return
+  const props = PropertiesService.getScriptProperties()
+  const raw   = props.getProperty('trigger_' + triggerId)
+  if (!raw) return
   props.deleteProperty('trigger_' + triggerId)
   deleteTriggerById(triggerId)
-  processEvent(eventId)
+
+  // New format: stored value is JSON-serialised parsed event data
+  // Legacy format: stored value was a plain event ID string
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.title) { _doProcess(parsed); return }
+  } catch (_) {}
+  processEvent(raw) // legacy fallback
 }
 
 function deleteTriggerById(uid) {
@@ -377,23 +385,24 @@ function schedulePostLessonTrigger(event) {
   const props   = PropertiesService.getScriptProperties()
   const eventId = event.getId()
 
-  // Skip if already scheduled (prevents duplicate triggers)
   if (props.getProperty(eventKey(eventId))) return
 
-  // Mark as scheduled so the evening check skips it
+  const parsed = parseCalendarEvent(event)
+  if (!parsed) { console.log('Skipping non-tennis event:', event.getTitle()); return }
+
   props.setProperty(eventKey(eventId), '1')
 
   const fireAt = new Date(event.getEndTime().getTime() + 5 * 60 * 1000)
   if (fireAt <= new Date()) {
-    // Already past — fire immediately
-    processEvent(eventId)
+    _doProcess(parsed)
     return
   }
 
+  // Store the parsed data so the trigger never needs to re-fetch the event by ID
   const trigger = ScriptApp.newTrigger('runScheduledLesson')
     .timeBased().at(fireAt).create()
 
-  props.setProperty('trigger_' + trigger.getUniqueId(), eventId)
+  props.setProperty('trigger_' + trigger.getUniqueId(), JSON.stringify(parsed))
   console.log('Trigger scheduled:', event.getTitle(), '@', fireAt)
 }
 
@@ -443,7 +452,8 @@ function dailyEveningCheck() {
     if (!e.getTitle().startsWith('🎾')) return
     if (props.getProperty(eventKey(e.getId()))) return  // already handled
     if (e.getEndTime() <= now) {
-      processEvent(e.getId())
+      props.setProperty(eventKey(e.getId()), '1')
+      processEventObject(e)
       fired++
     } else {
       schedulePostLessonTrigger(e)  // ends later tonight
